@@ -1,0 +1,31 @@
+# Ignore all downloaded WhatsApp files and data
+*.pdf
+*.doc
+*.docx
+*.xls
+*.xlsx
+*.ppt
+*.pptx
+*.csv
+*.txt
+*.rtf
+*.odt
+*.ods
+*.zip
+*.7z
+*.rar
+
+# Ignore WhatsApp contact/group directories (numbered @lid and @g.us folders)
+[0-9]*@lid/
+[0-9]*@g.us/
+*@lid/
+*@g.us/
+*@s.whatsapp.net/
+
+# Ignore state and temp directories
+.whatsapp_to_gdrive/
+__pycache__/
+*.py[cod]
+.DS_Store
+.env
+*.log

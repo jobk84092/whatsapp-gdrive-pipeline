@@ -1,0 +1,54 @@
+import os
+from datetime import datetime, timedelta, date
+from collections import defaultdict
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+
+sizes_by_day = defaultdict(int)
+files_count_by_day = defaultdict(int)
+
+total_bytes = 0
+for dirpath, dirnames, filenames in os.walk(ROOT):
+    # Skip common metadata and hidden directories
+    parts = dirpath.split(os.sep)
+    if any(part.startswith('.') for part in parts):
+        continue
+    for fn in filenames:
+        if fn.startswith('.'):
+            continue
+        fp = os.path.join(dirpath, fn)
+        try:
+            st = os.stat(fp)
+        except (FileNotFoundError, PermissionError):
+            continue
+        day = datetime.fromtimestamp(st.st_mtime).date()
+        sizes_by_day[day] += st.st_size
+        files_count_by_day[day] += 1
+        total_bytes += st.st_size
+
+# Helper to format bytes
+UNITS = ['B','KB','MB','GB','TB']
+
+def fmt_bytes(n: int) -> str:
+    f = float(n)
+    unit_idx = 0
+    while f >= 1024 and unit_idx < len(UNITS)-1:
+        f /= 1024.0
+        unit_idx += 1
+    if unit_idx == 0:
+        return f"{int(f)} {UNITS[unit_idx]}"
+    return f"{f:.2f} {UNITS[unit_idx]}"
+
+# Only show last 60 days for brevity
+cutoff = date.today() - timedelta(days=60)
+items = [(d, sizes_by_day[d], files_count_by_day[d]) for d in sizes_by_day if d >= cutoff]
+items.sort(key=lambda x: x[0], reverse=True)
+
+print("Daily downloads (last 60 days):")
+for d, b, c in items:
+    print(f"{d.isoformat()}\t{fmt_bytes(b)}\t{c} files")
+
+print("\nTotals:")
+print(f"Grand total size across all files: {fmt_bytes(total_bytes)}")
+print(f"Days counted: {len(sizes_by_day)}")
+print(f"Last day present: {max(sizes_by_day).isoformat() if sizes_by_day else 'N/A'}")

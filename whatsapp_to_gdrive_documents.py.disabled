@@ -1,0 +1,312 @@
+#!/usr/bin/env python3
+import json
+import time
+import shutil
+import hashlib
+import zipfile
+import subprocess
+from pathlib import Path
+from datetime import datetime, date
+
+# ------------------- DESTINATION (your Drive folder) -------------------
+GDRIVE_TARGET = Path(
+    "/Users/jobkimani/Library/CloudStorage/GoogleDrive-sdhudjobkimani@gmail.com/"
+    "My Drive/housing/Strategy and projects/projects/AHP Project Pipeline/"
+    "Whatsapp Project Reports and Photos"
+)
+
+# ------------------- SOURCE (common WhatsApp locations) ----------------
+WHATSAPP_CANDIDATES = [
+    # Often where WhatsApp “Save to Downloads” goes:
+    Path.home() / "Downloads" / "WhatsApp",
+    Path.home() / "Downloads" / "WhatsApp Documents",
+
+    # WhatsApp Desktop media storage (varies by version, but this is common):
+    Path.home() / "Library" / "Group Containers" / "group.net.whatsapp.WhatsApp.shared" / "Message" / "Media",
+
+    # Some installs use Containers path:
+    Path.home() / "Library" / "Containers" / "WhatsApp" / "Data" / "Library" / "Application Support" / "WhatsApp" / "Media",
+]
+
+# File types to include (documents only)
+EXTENSIONS = {
+    ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
+    ".csv", ".txt", ".rtf", ".odt", ".ods"
+}
+
+# Daily cap (compressed archive size target)
+DAILY_CAP_BYTES = 100 * 1024 * 1024  # 100 MB
+
+# Skip single files larger than this (helps stay within cap)
+MAX_SINGLE_FILE_BYTES = 50 * 1024 * 1024  # 50 MB
+
+# ------------------- STATE (to ensure only new files) ------------------
+STATE_DIR = Path.home() / ".whatsapp_to_gdrive"
+STATE_DIR.mkdir(exist_ok=True)
+STATE_FILE = STATE_DIR / "state.json"
+TMP_DIR = STATE_DIR / "tmp"
+TMP_DIR.mkdir(exist_ok=True)
+
+def sha256_file(path: Path, chunk_size: int = 1024 * 1024) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(chunk_size)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+def ghostscript_available() -> bool:
+    return shutil.which("gs") is not None
+
+def compress_pdf_with_ghostscript(src: Path) -> Path | None:
+    """Compress a PDF using Ghostscript if available. Returns path to compressed file or None on failure/unavailable."""
+    if not ghostscript_available():
+        return None
+    if src.suffix.lower() != ".pdf":
+        return None
+    out = TMP_DIR / (src.stem + "-compressed.pdf")
+    cmd = [
+        "gs",
+        "-sDEVICE=pdfwrite",
+        "-dCompatibilityLevel=1.4",
+        "-dPDFSETTINGS=/ebook",
+        "-dNOPAUSE",
+        "-dQUIET",
+        "-dBATCH",
+        f"-sOutputFile={out}",
+        str(src),
+    ]
+    try:
+        subprocess.run(cmd, check=True)
+        # Ensure output exists and smaller; otherwise prefer original
+        if out.exists() and out.stat().st_size < src.stat().st_size:
+            return out
+    except Exception:
+        pass
+    return None
+
+def load_state():
+    if STATE_FILE.exists():
+        try:
+            return json.loads(STATE_FILE.read_text())
+        except Exception:
+            pass
+    return {"seen_hashes": {}}
+
+def save_state(state):
+    STATE_FILE.write_text(json.dumps(state, indent=2))
+
+def find_source() -> Path | None:
+    for p in WHATSAPP_CANDIDATES:
+        if p.exists():
+            return p
+    return None
+
+def iter_files(root: Path):
+    for path in root.rglob("*"):
+        if path.is_file():
+            yield path
+
+def safe_copy(src: Path, dst_dir: Path) -> Path:
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    dst = dst_dir / src.name
+
+    if dst.exists():
+        stem, suf = src.stem, src.suffix
+        i = 1
+        while True:
+            candidate = dst_dir / f"{stem} ({i}){suf}"
+            if not candidate.exists():
+                dst = candidate
+                break
+            i += 1
+
+    shutil.copy2(src, dst)
+    return dst
+
+def day_from_mtime(p: Path) -> date:
+    try:
+        ts = p.stat().st_mtime
+    except Exception:
+        ts = time.time()
+    return datetime.fromtimestamp(ts).date()
+
+
+def add_files_to_daily_zip(day: date, files: list[Path], seen: dict[str, dict]) -> tuple[int, int, int]:
+    """Create/append to a daily zip for the given day while enforcing caps.
+    Returns (added_count, deferred_count, skipped_duplicates).
+    """
+    archives_dir = GDRIVE_TARGET / "archives"
+    archives_dir.mkdir(parents=True, exist_ok=True)
+    zip_path = archives_dir / f"{day.isoformat()}-docs.zip"
+
+    # Open zip in append/create mode
+    with zipfile.ZipFile(zip_path, mode="a", compression=zipfile.ZIP_DEFLATED) as zf:
+        # Current size of the zip (approximate compressed size)
+        try:
+            current_zip_size = zip_path.stat().st_size
+        except FileNotFoundError:
+            current_zip_size = 0
+
+        # Sort small-to-large for better packing under cap
+        files_sorted = sorted(files, key=lambda p: p.stat().st_size if p.exists() else 0)
+
+        added = 0
+        deferred = 0
+        dupes = 0
+        added_entries: list[dict] = []
+
+        existing_names = set(zf.namelist())
+
+        def unique_name(base: str) -> str:
+            if base not in existing_names:
+                existing_names.add(base)
+                return base
+            stem = Path(base).stem
+            suf = Path(base).suffix
+            i = 1
+            while True:
+                candidate = f"{stem} ({i}){suf}"
+                if candidate not in existing_names:
+                    existing_names.add(candidate)
+                    return candidate
+                i += 1
+
+        for f in files_sorted:
+            # Skip very small files and very large single files
+            try:
+                sz = f.stat().st_size
+            except Exception:
+                continue
+            if sz < 1024:
+                continue
+            if sz >= MAX_SINGLE_FILE_BYTES:
+                deferred += 1
+                continue
+
+            # Dedup by content hash
+            try:
+                h = sha256_file(f)
+            except Exception:
+                continue
+            if h in seen:
+                dupes += 1
+                continue
+
+            # Predict next size by original size (conservative):
+            # We enforce cap using current zip size + original size approximation.
+            # This tends to stay under 100MB, and is simple/reliable.
+            if current_zip_size + sz > DAILY_CAP_BYTES:
+                deferred += 1
+                continue
+
+            # Optionally compress PDFs further using Ghostscript
+            to_write = f
+            arcname = f.name
+            if f.suffix.lower() == ".pdf":
+                comp = compress_pdf_with_ghostscript(f)
+                if comp is not None:
+                    to_write = comp
+                    arcname = f.stem + "-compressed.pdf"
+
+            arcname = unique_name(arcname)
+            try:
+                zf.write(to_write, arcname=arcname)
+            except Exception:
+                # If writing fails, skip quietly
+                continue
+
+            # Update bookkeeping
+            added += 1
+            current_zip_size = zip_path.stat().st_size
+            final_hash = sha256_file(to_write)
+            seen[final_hash] = {"src": str(f), "dst": f"{zip_path}:{arcname}", "ts": int(time.time())}
+            added_entries.append({
+                "day": day.isoformat(),
+                "zip": str(zip_path),
+                "arcname": arcname,
+                "original_name": f.name,
+                "src": str(f),
+                "size_bytes": to_write.stat().st_size if to_write.exists() else 0,
+                "hash": final_hash,
+            })
+
+    # Write summary json alongside the zip
+    summary = {
+        "day": day.isoformat(),
+        "zip": str(zip_path),
+        "zip_size_bytes": zip_path.stat().st_size if zip_path.exists() else 0,
+        "added_files": added,
+        "deferred_files": deferred,
+        "skipped_duplicates": dupes,
+        "cap_bytes": DAILY_CAP_BYTES,
+        "max_single_file_bytes": MAX_SINGLE_FILE_BYTES,
+    }
+    (GDRIVE_TARGET / "archives" / f"{day.isoformat()}-summary.json").write_text(json.dumps(summary, indent=2))
+
+    # Write daily CSV report
+    import csv
+    csv_path = GDRIVE_TARGET / "archives" / f"{day.isoformat()}-report.csv"
+    with csv_path.open("w", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=[
+            "day", "zip", "arcname", "original_name", "src", "size_bytes", "hash"
+        ])
+        writer.writeheader()
+        for row in added_entries:
+            writer.writerow(row)
+
+    # Append to global catalog (JSONL)
+    catalog_path = GDRIVE_TARGET / "archives" / "catalog.jsonl"
+    with catalog_path.open("a") as fh:
+        for row in added_entries:
+            fh.write(json.dumps(row) + "\n")
+
+    return added, deferred, dupes
+
+
+def main():
+    src_root = find_source()
+    if not src_root:
+        print("ERROR: Could not find WhatsApp source folder.")
+        print("Edit WHATSAPP_CANDIDATES to point to your WhatsApp media/downloads folder.")
+        return
+
+    GDRIVE_TARGET.mkdir(parents=True, exist_ok=True)
+
+    state = load_state()
+    seen = state.get("seen_hashes", {})
+
+    scanned = 0
+    by_day: dict[date, list[Path]] = {}
+
+    # Scan and bucket files by day (mtime)
+    for f in iter_files(src_root):
+        if f.suffix.lower() not in EXTENSIONS:
+            continue
+        scanned += 1
+        d = day_from_mtime(f)
+        by_day.setdefault(d, []).append(f)
+
+    total_added = 0
+    total_deferred = 0
+    total_dupes = 0
+
+    # Process each day independently, enforce per-day cap
+    for d, files in sorted(by_day.items()):
+        added, deferred, dupes = add_files_to_daily_zip(d, files, seen)
+        total_added += added
+        total_deferred += deferred
+        total_dupes += dupes
+        print(f"Day {d.isoformat()}: added={added} deferred={deferred} duplicates={dupes}")
+
+    state["seen_hashes"] = seen
+    save_state(state)
+
+    print(f"Done. Scanned: {scanned} | Added: {total_added} | Deferred: {total_deferred} | Duplicates: {total_dupes}")
+    print(f"Source: {src_root}")
+    print(f"Target: {GDRIVE_TARGET}")
+
+if __name__ == "__main__":
+    main()

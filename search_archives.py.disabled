@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import sys
+from pathlib import Path
+import zipfile
+
+ROOT = Path(__file__).parent
+ARCHIVES = ROOT / "archives"
+CATALOG = ARCHIVES / "catalog.jsonl"
+
+
+def load_catalog():
+    entries = []
+    if CATALOG.exists():
+        with CATALOG.open() as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    entries.append(json.loads(line))
+                except Exception:
+                    continue
+    else:
+        # Fallback: build minimal catalog from zip contents
+        for zf_path in ARCHIVES.glob("*-docs.zip"):
+            try:
+                with zipfile.ZipFile(zf_path) as zf:
+                    # File naming is YYYY-MM-DD-docs.zip; take first 10 chars
+                    day = zf_path.name[:10]
+                    for name in zf.namelist():
+                        entries.append({
+                            "day": day,
+                            "zip": str(zf_path),
+                            "arcname": name,
+                            "original_name": name,
+                            "src": "",
+                            "size_bytes": 0,
+                            "hash": "",
+                        })
+            except Exception:
+                pass
+    return entries
+
+
+def search(entries, query: str, day: str | None):
+    q = query.lower()
+    results = []
+    for e in entries:
+        if day and e.get("day") != day:
+            continue
+        if q in e.get("original_name", "").lower() or q in e.get("arcname", "").lower() or q in e.get("src", "").lower():
+            results.append(e)
+    return results
+
+
+def extract_results(results, outdir: Path):
+    outdir.mkdir(parents=True, exist_ok=True)
+    # Group by zip
+    by_zip = {}
+    for r in results:
+        by_zip.setdefault(r["zip"], []).append(r)
+    for zpath, rows in by_zip.items():
+        try:
+            with zipfile.ZipFile(zpath) as zf:
+                for r in rows:
+                    try:
+                        zf.extract(r["arcname"], path=outdir)
+                    except Exception as ex:
+                        print(f"Failed to extract {r['arcname']} from {zpath}: {ex}", file=sys.stderr)
+        except Exception as ex:
+            print(f"Failed to open zip {zpath}: {ex}", file=sys.stderr)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Search archived WhatsApp documents.")
+    parser.add_argument("--query", "-q", required=True, help="Substring to search in names and sources")
+    parser.add_argument("--day", "-d", help="Restrict to specific day YYYY-MM-DD")
+    parser.add_argument("--extract-dir", "-e", help="Directory to extract matching files")
+    args = parser.parse_args()
+
+    entries = load_catalog()
+    results = search(entries, args.query, args.day)
+
+    if not results:
+        print("No matches.")
+        return
+
+    print(f"Found {len(results)} matches:")
+    for r in results:
+        print(f"{r['day']}\t{Path(r['zip']).name}\t{r['arcname']}\t{r.get('src','')}")
+
+    if args.extract_dir:
+        extract_results(results, Path(args.extract_dir))
+        print(f"Extracted to {args.extract_dir}")
+
+
+if __name__ == "__main__":
+    main()

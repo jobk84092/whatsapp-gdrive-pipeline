@@ -1,0 +1,35 @@
+#!/usr/bin/env python3
+import json
+from pathlib import Path
+import zipfile
+
+ROOT = Path(__file__).parent
+ARCHIVES = ROOT / "archives"
+CATALOG = ARCHIVES / "catalog.jsonl"
+
+
+def main():
+    ARCHIVES.mkdir(exist_ok=True)
+    with CATALOG.open("w") as fh:
+        for zf_path in sorted(ARCHIVES.glob("*-docs.zip")):
+            try:
+                with zipfile.ZipFile(zf_path) as zf:
+                    day = zf_path.name[:10]
+                    for name in zf.namelist():
+                        row = {
+                            "day": day,
+                            "zip": str(zf_path),
+                            "arcname": name,
+                            "original_name": name,
+                            "src": "",
+                            "size_bytes": 0,
+                            "hash": "",
+                        }
+                        fh.write(json.dumps(row) + "\n")
+            except Exception:
+                continue
+    print(f"Catalog rebuilt at {CATALOG}")
+
+
+if __name__ == "__main__":
+    main()
