@@ -15,6 +15,9 @@
 *.7z
 *.rar
 
+# But DO track requirements.txt (project dependencies)
+!requirements.txt
+
 # Ignore WhatsApp contact/group directories (numbered @lid and @g.us folders)
 [0-9]*@lid/
 [0-9]*@g.us/
